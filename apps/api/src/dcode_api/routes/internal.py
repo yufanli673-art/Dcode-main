@@ -1,0 +1,422 @@
+"""Internal retrieval and graph-query endpoints."""
+
+import re
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from uuid import UUID
+
+from dcode_shared.db.models import Chunk as ChunkRow
+from dcode_shared.db.models import Edge, Repo, Symbol
+from dcode_shared.internal import INTERNAL_API_KEY_HEADER
+from dcode_shared.schemas import Chunk, Location, ScoreComponents
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+
+from dcode_api.deps import get_db
+from dcode_api.settings import api_settings
+
+
+async def _require_internal_api_key(
+    x_dcode_internal_key: str | None = Header(default=None, alias=INTERNAL_API_KEY_HEADER),
+) -> None:
+    if x_dcode_internal_key != api_settings.internal_api_key:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "FORBIDDEN", "message": "internal route requires service auth"},
+        )
+
+
+router = APIRouter(tags=["internal"], dependencies=[Depends(_require_internal_api_key)])
+
+_TERM_SPLIT_RE = re.compile(r"\s+")
+_SEARCH_CANDIDATE_LIMIT = 50
+_RRF_K = 60
+_REFERENCE_EDGE_TYPES = ("calls", "references")
+_MODULE_REFERENCE_EDGE_TYPES = ("calls", "references", "imports")
+
+
+@dataclass(frozen=True)
+class SearchCandidate:
+    row: ChunkRow
+    sparse_score: float = 0.0
+    dense_score: float = 0.0
+    fused_score: float = 0.0
+    rerank_score: float = 0.0
+
+
+@router.get("/search", response_model=list[Chunk])
+async def search(
+    repo_id: UUID,
+    query: str = Query(..., min_length=1),
+    k: int = Query(10, ge=1, le=50),
+    db: AsyncSession = Depends(get_db),
+) -> list[Chunk]:
+    await _require_repo(db, repo_id)
+    return await _search_chunks(db, repo_id, query, k)
+
+
+@router.get("/find_definition", response_model=list[Location])
+async def find_definition(
+    repo_id: UUID,
+    symbol: str = Query(..., min_length=1),
+    db: AsyncSession = Depends(get_db),
+) -> list[Location]:
+    await _require_repo(db, repo_id)
+    return await _find_definitions(db, repo_id, symbol)
+
+
+@router.get("/find_references", response_model=list[Location])
+async def find_references(
+    repo_id: UUID,
+    symbol: str = Query(..., min_length=1),
+    db: AsyncSession = Depends(get_db),
+) -> list[Location]:
+    await _require_repo(db, repo_id)
+    return await _find_references(db, repo_id, symbol)
+
+
+@router.get("/get_dependencies", response_model=list[Location])
+async def get_dependencies(
+    repo_id: UUID,
+    module: str = Query(..., min_length=1),
+    db: AsyncSession = Depends(get_db),
+) -> list[Location]:
+    await _require_repo(db, repo_id)
+    return await _get_dependencies(db, repo_id, module)
+
+
+@router.get("/get_file_outline", response_model=list[Location])
+async def get_file_outline(
+    repo_id: UUID,
+    path: str = Query(..., min_length=1),
+    db: AsyncSession = Depends(get_db),
+) -> list[Location]:
+    await _require_repo(db, repo_id)
+    return await _get_file_outline(db, repo_id, path)
+
+
+async def _require_repo(db: AsyncSession, repo_id: UUID) -> Repo:
+    repo = await db.get(Repo, repo_id)
+    if repo is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"code": "REPO_NOT_FOUND", "message": f"Unknown repo_id: {repo_id}"},
+        )
+    return repo
+
+
+async def _search_chunks(db: AsyncSession, repo_id: UUID, query: str, k: int) -> list[Chunk]:
+    query_text = query.strip()
+    if not query_text:
+        return []
+
+    terms = _query_terms(query_text)
+    sparse = await _search_sparse_candidates(
+        db, repo_id, query_text, terms, limit=max(k, _SEARCH_CANDIDATE_LIMIT)
+    )
+    query_vector = await _embed_search_query(query_text)
+    dense = await _search_dense_candidates(
+        db,
+        repo_id,
+        query_vector,
+        limit=max(k, _SEARCH_CANDIDATE_LIMIT),
+    )
+    fused = _fuse_search_candidates(sparse, dense)
+    reranked = _identity_rerank(fused)
+    return [_chunk_from_candidate(candidate) for candidate in reranked[:k]]
+
+
+async def _search_sparse_candidates(
+    db: AsyncSession,
+    repo_id: UUID,
+    query: str,
+    terms: list[str],
+    *,
+    limit: int,
+) -> list[SearchCandidate]:
+    patterns = [f"%{term}%" for term in terms]
+    conditions = []
+    for pattern in patterns:
+        conditions.extend(
+            [
+                ChunkRow.symbol_name.ilike(pattern),
+                ChunkRow.file_path.ilike(pattern),
+                ChunkRow.content.ilike(pattern),
+            ]
+        )
+
+    stmt = select(ChunkRow).where(ChunkRow.repo_id == repo_id).where(or_(*conditions))
+    result = await db.execute(stmt)
+    rows = list(result.scalars().all())
+    ranked = sorted(rows, key=lambda row: _chunk_rank(row, query, terms), reverse=True)
+    return [
+        SearchCandidate(row=row, sparse_score=_chunk_rank(row, query, terms))
+        for row in ranked[:limit]
+    ]
+
+
+async def _search_dense_candidates(
+    db: AsyncSession,
+    repo_id: UUID,
+    query_vector: Sequence[float] | None,
+    *,
+    limit: int,
+) -> list[SearchCandidate]:
+    # Stub embedding mode deliberately degrades to sparse-only until a real
+    # query embedder is wired into the API.
+    if query_vector is None:
+        return []
+
+    distance = ChunkRow.embedding.cosine_distance(list(query_vector))
+    stmt = (
+        select(ChunkRow, (1.0 - distance).label("dense_score"))
+        .where(ChunkRow.repo_id == repo_id)
+        .where(ChunkRow.embedding.is_not(None))
+        .order_by(distance)
+        .limit(limit)
+    )
+    result = await db.execute(stmt)
+    candidates: list[SearchCandidate] = []
+    for row, dense_score in result.all():
+        candidates.append(SearchCandidate(row=row, dense_score=float(dense_score)))
+    return candidates
+
+
+async def _embed_search_query(query: str) -> list[float] | None:
+    if api_settings.embedding_model == "stub":
+        return None
+
+    # The API has not yet been wired to the real OD-2 embedding model client.
+    # Until then, disable dense search rather than mixing incompatible vectors.
+    _ = query
+    return None
+
+
+def _fuse_search_candidates(
+    sparse: list[SearchCandidate],
+    dense: list[SearchCandidate],
+) -> list[SearchCandidate]:
+    by_chunk_id: dict[UUID, SearchCandidate] = {}
+    sparse_ranks = {candidate.row.id: index + 1 for index, candidate in enumerate(sparse)}
+    dense_ranks = {candidate.row.id: index + 1 for index, candidate in enumerate(dense)}
+
+    for candidate in sparse:
+        by_chunk_id[candidate.row.id] = candidate
+
+    for candidate in dense:
+        existing = by_chunk_id.get(candidate.row.id)
+        if existing is None:
+            by_chunk_id[candidate.row.id] = candidate
+            continue
+        by_chunk_id[candidate.row.id] = SearchCandidate(
+            row=existing.row,
+            sparse_score=existing.sparse_score,
+            dense_score=candidate.dense_score,
+        )
+
+    fused: list[SearchCandidate] = []
+    for chunk_id, candidate in by_chunk_id.items():
+        fused_score = 0.0
+        sparse_rank = sparse_ranks.get(chunk_id)
+        dense_rank = dense_ranks.get(chunk_id)
+        if sparse_rank is not None:
+            fused_score += _rrf_score(sparse_rank)
+        if dense_rank is not None:
+            fused_score += _rrf_score(dense_rank)
+        fused.append(
+            SearchCandidate(
+                row=candidate.row,
+                sparse_score=candidate.sparse_score,
+                dense_score=candidate.dense_score,
+                fused_score=fused_score,
+            )
+        )
+
+    return sorted(
+        fused,
+        key=lambda candidate: (
+            candidate.fused_score,
+            candidate.sparse_score,
+            candidate.dense_score,
+            candidate.row.file_path,
+            candidate.row.start_line,
+        ),
+        reverse=True,
+    )
+
+
+def _identity_rerank(candidates: list[SearchCandidate]) -> list[SearchCandidate]:
+    return [
+        SearchCandidate(
+            row=candidate.row,
+            sparse_score=candidate.sparse_score,
+            dense_score=candidate.dense_score,
+            fused_score=candidate.fused_score,
+            rerank_score=candidate.fused_score,
+        )
+        for candidate in candidates
+    ]
+
+
+def _rrf_score(rank: int) -> float:
+    return 1.0 / (_RRF_K + rank)
+
+
+def _chunk_from_candidate(candidate: SearchCandidate) -> Chunk:
+    return Chunk(
+        chunk_id=candidate.row.id,
+        file_path=candidate.row.file_path,
+        symbol_name=candidate.row.symbol_name,
+        start_line=candidate.row.start_line,
+        end_line=candidate.row.end_line,
+        content=candidate.row.content,
+        score=candidate.rerank_score,
+        score_components=ScoreComponents(
+            dense=candidate.dense_score,
+            sparse=candidate.sparse_score,
+            rerank=candidate.rerank_score,
+        ),
+    )
+
+
+async def _find_definitions(db: AsyncSession, repo_id: UUID, symbol: str) -> list[Location]:
+    rows = await _resolve_symbols(db, repo_id, symbol)
+    return [_location_from_symbol(row) for row in rows]
+
+
+async def _find_references(db: AsyncSession, repo_id: UUID, symbol: str) -> list[Location]:
+    targets = await _resolve_symbols(db, repo_id, symbol)
+    if not targets:
+        return []
+
+    edge_types = _reference_edge_types(targets)
+    source_symbol = aliased(Symbol)
+    stmt = (
+        select(source_symbol)
+        .join(Edge, Edge.source_id == source_symbol.id)
+        .where(Edge.repo_id == repo_id)
+        .where(Edge.edge_type.in_(edge_types))
+        .where(Edge.target_id.in_([row.id for row in targets]))
+        .order_by(source_symbol.file_path, source_symbol.line, source_symbol.qualified_name)
+    )
+    result = await db.execute(stmt)
+    return _unique_locations(_location_from_symbol(row) for row in result.scalars().all())
+
+
+async def _get_dependencies(db: AsyncSession, repo_id: UUID, module: str) -> list[Location]:
+    sources = await _resolve_symbols(db, repo_id, module, module_only=True)
+    if not sources:
+        return []
+
+    target_symbol = aliased(Symbol)
+    stmt = (
+        select(target_symbol)
+        .join(Edge, Edge.target_id == target_symbol.id)
+        .where(Edge.repo_id == repo_id)
+        .where(Edge.edge_type == "imports")
+        .where(Edge.source_id.in_([row.id for row in sources]))
+        .order_by(target_symbol.file_path, target_symbol.line, target_symbol.qualified_name)
+    )
+    result = await db.execute(stmt)
+    return _unique_locations(_location_from_symbol(row) for row in result.scalars().all())
+
+
+async def _get_file_outline(db: AsyncSession, repo_id: UUID, path: str) -> list[Location]:
+    stmt = (
+        select(Symbol)
+        .where(Symbol.repo_id == repo_id)
+        .where(Symbol.file_path == path)
+        .order_by(Symbol.file_path, Symbol.line, Symbol.qualified_name)
+    )
+    result = await db.execute(stmt)
+    return [_location_from_symbol(row) for row in result.scalars().all()]
+
+
+async def _resolve_symbols(
+    db: AsyncSession,
+    repo_id: UUID,
+    symbol: str,
+    *,
+    module_only: bool = False,
+) -> list[Symbol]:
+    base_stmt = select(Symbol).where(Symbol.repo_id == repo_id)
+    if module_only:
+        base_stmt = base_stmt.where(Symbol.kind == "module")
+
+    stmt = base_stmt.order_by(Symbol.qualified_name, Symbol.file_path, Symbol.line)
+    result = await db.execute(stmt)
+    rows = list(result.scalars().all())
+    return _select_symbol_matches(rows, symbol)
+
+
+def _query_terms(query: str) -> list[str]:
+    lowered = query.lower().strip()
+    terms = [term for term in _TERM_SPLIT_RE.split(lowered) if term]
+    if lowered not in terms:
+        return [lowered, *terms]
+    return terms
+
+
+def _chunk_rank(row: ChunkRow, query: str, terms: list[str]) -> float:
+    query_lower = query.lower()
+    symbol = row.symbol_name.lower()
+    path = row.file_path.lower()
+    content = row.content.lower()
+    score = 0.0
+
+    if symbol == query_lower:
+        score += 100.0
+    if path == query_lower:
+        score += 90.0
+    if query_lower in symbol:
+        score += 35.0
+    if query_lower in path:
+        score += 25.0
+    if query_lower in content:
+        score += 10.0
+
+    for term in terms:
+        if term in symbol:
+            score += 12.0
+        if term in path:
+            score += 8.0
+        if term in content:
+            score += 4.0
+
+    return score
+
+
+def _location_from_symbol(row: Symbol) -> Location:
+    return Location(
+        symbol=row.qualified_name,
+        file_path=row.file_path,
+        line=row.line,
+        chunk_id=row.chunk_id,
+    )
+
+
+def _unique_locations(locations: Iterable[Location]) -> list[Location]:
+    unique: list[Location] = []
+    seen: set[tuple[str, str, int, UUID | None]] = set()
+    for location in locations:
+        key = (location.symbol, location.file_path, location.line, location.chunk_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(location)
+    return unique
+
+
+def _select_symbol_matches(rows: Sequence[Symbol], symbol: str) -> list[Symbol]:
+    exact = [row for row in rows if row.qualified_name == symbol]
+    if exact:
+        return exact
+    return [row for row in rows if row.qualified_name.endswith(f".{symbol}")]
+
+
+def _reference_edge_types(targets: Sequence[Symbol]) -> tuple[str, ...]:
+    if any(target.kind == "module" for target in targets):
+        return _MODULE_REFERENCE_EDGE_TYPES
+    return _REFERENCE_EDGE_TYPES
